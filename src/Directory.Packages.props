@@ -5,7 +5,7 @@
   </PropertyGroup>
   <ItemGroup>
     <PackageVersion Include="MarkdownSnippets.MsBuild" Version="30.0.1" />
-    <PackageVersion Include="ProjectDefaults" Version="1.0.193" />
+    <PackageVersion Include="ProjectDefaults" Version="1.0.194" />
     <PackageVersion Include="TUnit" Version="1.90.6" />
   </ItemGroup>
 </Project>
