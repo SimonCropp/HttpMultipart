@@ -329,8 +329,13 @@ sealed class MultipartReaderStream :
             // It should have all been buffered.
             Debug.Assert(read == length);
 
-            // Whitespace may exceed the buffer.
-            var line = await stream.innerStream.ReadLineAsync(lengthLimit: 100, cancellationToken);
+            // Whitespace may exceed the buffer. It almost never does, and taking the line from the buffer
+            // when it has all of it skips the Task the async read would allocate to hand it back.
+            if (!stream.innerStream.TryReadBufferedLine(lengthLimit: 100, out var line))
+            {
+                line = await stream.innerStream.ReadLineAsync(lengthLimit: 100, cancellationToken);
+            }
+
             var remainder = line.AsSpan().Trim();
             if (remainder.Equals("--", StringComparison.Ordinal))
             {

@@ -72,4 +72,60 @@ static class Bodies
         writer.Terminate().GetAwaiter().GetResult();
         return (stream.ToArray(), writer.Boundary);
     }
+
+    // Headers a real part might carry. Each arm takes a prefix of this list, so every arm's lines are a
+    // subset of the next one's, and the long Content-Disposition line is in every arm past the first.
+    static readonly string[] headerLines =
+    [
+        "Content-Type: application/json; charset=utf-8",
+        "Content-Disposition: form-data; name=\"attachment\"; filename=\"quarterly-report.json\"",
+        "X-Request-Id: 0f8fad5b-d9cb-469f-a165-70867728950e",
+        "Content-ID: <part@example.org>",
+        "Content-Location: /items/42",
+        "Content-Transfer-Encoding: binary",
+        "Content-Length: 16",
+        "Content-Language: en"
+    ];
+
+    /// <summary>
+    /// A body of <paramref name="count"/> parts, each carrying the first <paramref name="headers"/> of
+    /// <see cref="headerLines"/>.
+    /// </summary>
+    /// <remarks>
+    /// The one body here that is hand-assembled: the writer frames a part with <c>Content-Type</c> and at
+    /// most <c>Content-Length</c>, and the point of this one is the lines past that. The benchmark reads
+    /// the first section back and checks it has every header, so a framing mistake here cannot pass for a
+    /// cheaper read.
+    /// </remarks>
+    public static (byte[] Body, string Boundary) ManyHeaders(int count, int headers)
+    {
+        var boundary = Guid.NewGuid().ToString("N");
+        var builder = new StringBuilder();
+        for (var i = 0; i < count; i++)
+        {
+            builder.Append($"--{boundary}\r\n");
+            for (var header = 0; header < headers; header++)
+            {
+                builder.Append($"{headerLines[header]}\r\n");
+            }
+
+            // Sixteen bytes, which is what the Content-Length line declares.
+            builder.Append("\r\na row of content\r\n");
+        }
+
+        builder.Append($"--{boundary}--\r\n");
+        return (Encoding.UTF8.GetBytes(builder.ToString()), boundary);
+    }
+
+    /// <summary><paramref name="count"/> CRLF-terminated header-sized lines.</summary>
+    public static byte[] Lines(int count)
+    {
+        var builder = new StringBuilder();
+        for (var i = 0; i < count; i++)
+        {
+            builder.Append($"{headerLines[i % headerLines.Length]}\r\n");
+        }
+
+        return Encoding.UTF8.GetBytes(builder.ToString());
+    }
 }

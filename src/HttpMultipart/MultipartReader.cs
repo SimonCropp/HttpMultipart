@@ -1,7 +1,8 @@
 // Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
 // Vendored from dotnet/aspnetcore, src/Http/WebUtilities, and adapted to this project's conventions:
-// headers are single-valued strings, and boundary de-quoting is inlined.
+// headers are single-valued strings, boundary de-quoting is inlined, and header lines are parsed from
+// the read buffer rather than read into a string first.
 
 namespace HttpMultipart;
 
@@ -9,6 +10,7 @@ using System;
 using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -25,6 +27,9 @@ sealed class MultipartReader :
 
     const int defaultBufferSize = 1024 * 4;
     const int drainBufferSize = 1024 * 4;
+
+    // Room on the stack to decode a header line of up to 255 bytes, which is nearly all of them.
+    const int stackCharsLength = 256;
 
     BufferedReadStream stream;
     MultipartBoundary boundary;
@@ -89,38 +94,96 @@ sealed class MultipartReader :
         };
     }
 
-    async Task<Dictionary<string, string>> ReadHeaders(CancellationToken cancel)
+    // A ValueTask, since with the headers buffered — the usual case — this completes without awaiting,
+    // and a Task would be allocated just to carry the dictionary back.
+    async ValueTask<Dictionary<string, string>> ReadHeaders(CancellationToken cancel)
     {
         var totalSize = 0;
         // Single-valued, last-wins: the sections this client reads never carry a repeated header.
         var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        var line = await stream.ReadLineAsync(HeadersLengthLimit, cancel);
-        while (!string.IsNullOrEmpty(line))
+        // Lines buffered whole are parsed from the buffer. One that is not, which takes a header longer
+        // than the 4 KB default buffer or one split across a refill, is read as a string and parsed the
+        // same way, after which the buffered lines resume.
+        while (!ReadBufferedHeaders(headers, ref totalSize))
         {
-            if (HeadersLengthLimit - totalSize < line.Length)
+            var line = await stream.ReadLineAsync(HeadersLengthLimit - totalSize, cancel);
+            if (line.Length == 0)
             {
-                throw new InvalidDataException($"Multipart headers length limit {HeadersLengthLimit} exceeded.");
+                break;
             }
 
-            totalSize += line.Length;
-            var splitIndex = line.IndexOf(':');
-            if (splitIndex <= 0)
-            {
-                throw new InvalidDataException($"Invalid header line: {line}");
-            }
-
-            var name = line[..splitIndex];
-            var value = line[(splitIndex + 1)..].Trim();
-            headers[name] = value;
-            if (headers.Count > HeadersCountLimit)
-            {
-                throw new InvalidDataException($"Multipart headers count limit {HeadersCountLimit} exceeded.");
-            }
-
-            line = await stream.ReadLineAsync(HeadersLengthLimit - totalSize, cancel);
+            AddHeader(headers, ref totalSize, line);
         }
 
         return headers;
+    }
+
+    /// <summary>
+    /// Parses header lines from the buffered data for as long as each is buffered whole. True at the
+    /// blank line that ends the headers; false at a line that is not all buffered, for the caller to
+    /// read the slow way.
+    /// </summary>
+    /// <remarks>
+    /// Each line is decoded into a char buffer on the stack, or a pooled one for a line too long for
+    /// that, rather than into a string, and parsed there. What reaches the heap is the name and the
+    /// value the dictionary keeps, and nothing else.
+    /// </remarks>
+    bool ReadBufferedHeaders(Dictionary<string, string> headers, ref int totalSize)
+    {
+        Span<char> stackChars = stackalloc char[stackCharsLength];
+        while (stream.TryTakeBufferedLine(HeadersLengthLimit - totalSize, out var bytes))
+        {
+            if (bytes.IsEmpty)
+            {
+                return true;
+            }
+
+            var maxChars = Encoding.UTF8.GetMaxCharCount(bytes.Length);
+            if (maxChars <= stackCharsLength)
+            {
+                var length = Encoding.UTF8.GetChars(bytes, stackChars);
+                AddHeader(headers, ref totalSize, stackChars[..length]);
+                continue;
+            }
+
+            var rented = ArrayPool<char>.Shared.Rent(maxChars);
+            try
+            {
+                var length = Encoding.UTF8.GetChars(bytes, rented);
+                AddHeader(headers, ref totalSize, rented.AsSpan(0, length));
+            }
+            finally
+            {
+                ArrayPool<char>.Shared.Return(rented);
+            }
+        }
+
+        return false;
+    }
+
+    // Both header paths parse here, so a line reads the same whichever one it came through. totalSize
+    // counts decoded characters, as it always has, not the bytes on the wire.
+    void AddHeader(Dictionary<string, string> headers, ref int totalSize, ReadOnlySpan<char> line)
+    {
+        if (HeadersLengthLimit - totalSize < line.Length)
+        {
+            throw new InvalidDataException($"Multipart headers length limit {HeadersLengthLimit} exceeded.");
+        }
+
+        totalSize += line.Length;
+        var splitIndex = line.IndexOf(':');
+        if (splitIndex <= 0)
+        {
+            throw new InvalidDataException($"Invalid header line: {line}");
+        }
+
+        var name = line[..splitIndex].ToString();
+        var value = line[(splitIndex + 1)..].Trim().ToString();
+        headers[name] = value;
+        if (headers.Count > HeadersCountLimit)
+        {
+            throw new InvalidDataException($"Multipart headers count limit {HeadersCountLimit} exceeded.");
+        }
     }
 
     /// <summary>
