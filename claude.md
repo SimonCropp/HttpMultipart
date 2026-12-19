@@ -70,7 +70,7 @@ Four are API, and deliberate — single-valued `Headers`, inlined boundary de-qu
 on `Stream` in a source package lands on every stream in the consuming project, and `DrainAsync` had
 exactly one caller — it is now a private `MultipartReader.Drain`. See `readme.md`.
 
-Two are bug fixes to code upstream still carries. The 28 ported upstream tests pass unchanged either
+The rest are fixes to code upstream still carries. The 28 ported upstream tests pass unchanged either
 way, which is what says the fixes are behaviour-preserving:
 
 - `BufferedReadStream` overrides `Read(Span<byte>)`. Upstream does not, and both read paths in
@@ -91,6 +91,14 @@ way, which is what says the fixes are behaviour-preserving:
   it ends the life of every section that reader produced, which is why the buffered read entry points
   now carry a `CheckDisposed`: a returned array belongs to the pool, and reading it has to fail rather
   than succeed quietly.
+- A line that is already buffered whole is taken straight from the buffer (`TryTakeBufferedLine`), and
+  `MultipartReader` parses header lines from those bytes through a char buffer on the stack. Upstream
+  copies every line into a new `MemoryStream`, decodes it to a string, then cuts the name and an
+  untrimmed value from that and trims a copy, so each header line allocates about 0.7 KB where the
+  dictionary keeps two strings. A line that runs across a refill still goes the `MemoryStream` way, and
+  both paths share `AddHeader`, so `HeadersLengthLimit` still counts decoded characters rather than
+  bytes. The fast path refuses a line at exactly the limit it is given, leaving it to the slow path to
+  throw, because the slow path counts the CR against the limit and not the LF.
 
 ## Constraints that are easy to break
 
@@ -111,7 +119,9 @@ way, which is what says the fixes are behaviour-preserving:
 - `MultipartReaderTests` / `BufferedReadStreamTests` — ported from aspnetcore, upstream method names
   kept so the files can be diffed against upstream when it grows a test.
 - `MultipartConformanceTests` — RFC 2046 edge cases upstream does not reach, plus the two places this
-  reader deliberately differs (single-valued headers, no `BaseStreamOffset`).
+  reader deliberately differs (single-valued headers, no `BaseStreamOffset`). The header-parsing tests
+  run at the default buffer and at the smallest one the reader accepts, because the two take different
+  paths through `ReadHeaders` and have to agree.
 - `MultipartRoundTripTests` — writer output fed back through the reader. Neither upstream repo has
   this, and it is what pins the two halves against each other.
 - `DisposalTests` — that disposing returns the buffer without closing the caller's stream, that a

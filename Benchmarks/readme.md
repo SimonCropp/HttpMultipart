@@ -91,15 +91,54 @@ the 4 KB read cap rather than anything about the scan.
 
 ### Per-section cost — `SectionBenchmarks`
 
-| Parts | Mean | Allocated |
+Before and after header lines were parsed from the read buffer, run back to back on .NET 10.0.16:
+
+| Parts | Before | After |
 | --- | --- | --- |
-| 10 | 6.7 µs | 23.1 KB |
-| 100 | 41.2 µs | 186.3 KB |
-| 1000 | 398.2 µs | 1,817.5 KB |
+| 10 | 3.3 µs, 23.1 KB | **2.1 µs, 10.4 KB** |
+| 100 | 29.4 µs, 186.3 KB | **17.8 µs, 61.7 KB** |
+| 1000 | 294.4 µs, 1,817.5 KB | **176.4 µs, 581.3 KB** |
 
 Compare the growth, not the totals — constructing the reader is a fixed cost in every arm. The margin
-is about **0.4 µs and 1.8 KB per part**: a reader stream, a header dictionary, and a string per header
-line.
+was about **0.29 µs and 1.8 KB per part** and is now **0.18 µs and 0.58 KB**. Each of these parts has
+one header line and two more lines the reader has to read: the end of the boundary line, and the
+blank line after the headers. Before, every one of the three copied itself into a new `MemoryStream`
+with a 200-byte array and came back in a new `Task<string>`. What is left is the reader
+stream, the header dictionary, and the header's name and value.
+
+### Header lines — `HeaderBenchmarks`
+
+1000 parts carrying one, four or eight headers, so the growth across the arms is the cost of a line:
+
+| Headers | Before | After |
+| --- | --- | --- |
+| 1 | 345.4 µs, 1.89 MB | **178.4 µs, 0.60 MB** |
+| 4 | 799.6 µs, 4.29 MB | **325.3 µs, 1.28 MB** |
+| 8 | 1,146.9 µs, 6.96 MB | **572.0 µs, 2.19 MB** |
+
+From one header to eight, a line cost **0.11 µs and about 760 bytes**; now it costs **0.06 µs and 237
+bytes**. Upstream decodes the line to a string, cuts the name and an untrimmed value from it, and trims
+a copy of the value, so a line became four strings as well as the `MemoryStream`. Now it is decoded
+into a char buffer on the stack and only the name and value reach the heap. What is left of the 237
+bytes is those two strings and the header dictionary growing to hold eight entries.
+
+### Line reads — `LineBenchmarks`
+
+`BufferedReadStream.ReadLine` and `ReadLineAsync` on their own, 1000 header-sized lines:
+
+| Buffer | Method | Before | After |
+| --- | --- | --- | --- |
+| 4 KB | `ReadLineAsync` | 73.4 µs, 451.4 KB | **25.7 µs, 172.9 KB** |
+| 4 KB | `ReadLine` | 56.2 µs, 381.0 KB | **15.6 µs, 102.6 KB** |
+| 32 bytes | `ReadLineAsync` | 117.9 µs, 451.4 KB | 118.8 µs, 425.2 KB |
+| 32 bytes | `ReadLine` | 74.7 µs, 381.0 KB | 78.6 µs, 354.8 KB |
+
+At the 4 KB default every line is buffered whole and is decoded straight from the buffer: what is left
+is the string itself, plus the `Task<string>` for the async call. The 32-byte buffer is shorter than
+half of the lines, so those run across a refill and still go through the `MemoryStream`. That path is
+here to show it costs about what it did: the 4 ns a line `ReadLine` lost there is the failed search
+for a buffered CRLF that comes first. The reader itself avoids the `Task` on the buffered path by
+calling `TryReadBufferedLine` before it awaits.
 
 ### Writing — `WriteBenchmarks`, `WriteLargeBenchmarks`
 

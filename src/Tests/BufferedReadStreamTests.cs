@@ -238,6 +238,118 @@ public class BufferedReadStreamTests
         await Assert.That(inner.ArrayWrites).IsZero();
     }
 
+    // A line whose CRLF is already buffered is taken straight from the buffer, and any other goes the slow
+    // way, through a MemoryStream. The tests below run at a buffer that holds all of the input and at one
+    // of 16 bytes that splits it, since the two paths have to agree.
+
+    // The CR counts against the limit and the LF does not, so 39 characters fit a limit of 40.
+    [Test]
+    [Arguments(4096)]
+    [Arguments(16)]
+    public async Task ReadLine_LineOneShortOfTheLimit_Succeeds(int bufferSize)
+    {
+        var content = new string('a', 39);
+        var stream = MakeStream(content + "\r\n", bufferSize);
+
+        await Assert.That(stream.ReadLine(lengthLimit: 40)).IsEqualTo(content);
+    }
+
+    [Test]
+    [Arguments(4096)]
+    [Arguments(16)]
+    public async Task ReadLine_LineAtTheLimit_Throws(int bufferSize)
+    {
+        var stream = MakeStream(new string('a', 40) + "\r\n", bufferSize);
+
+        var exception = Assert.ThrowsExactly<InvalidDataException>(() => stream.ReadLine(lengthLimit: 40));
+        await Assert.That(exception.Message).IsEqualTo("Line length limit 40 exceeded.");
+    }
+
+    [Test]
+    [Arguments(4096)]
+    [Arguments(16)]
+    public async Task ReadLineAsync_LineOneShortOfTheLimit_Succeeds(int bufferSize)
+    {
+        var content = new string('a', 39);
+        var stream = MakeStream(content + "\r\n", bufferSize);
+
+        var line = await stream.ReadLineAsync(lengthLimit: 40, CancellationToken.None);
+
+        await Assert.That(line).IsEqualTo(content);
+    }
+
+    [Test]
+    [Arguments(4096)]
+    [Arguments(16)]
+    public async Task ReadLineAsync_LineAtTheLimit_Throws(int bufferSize)
+    {
+        var stream = MakeStream(new string('a', 40) + "\r\n", bufferSize);
+
+        var exception = await Assert.ThrowsExactlyAsync<InvalidDataException>(() => stream.ReadLineAsync(lengthLimit: 40, CancellationToken.None));
+        await Assert.That(exception!.Message).IsEqualTo("Line length limit 40 exceeded.");
+    }
+
+    // The CR is the last byte of the first fill and the LF the first byte of the next, so what is
+    // buffered holds no CRLF: the line goes the slow way, and the one after it must still be found.
+    [Test]
+    public async Task ReadLineAsync_CrlfSplitAcrossARefill_Succeeds()
+    {
+        var stream = MakeStream("0123456789abcde\r\nnext\r\n", bufferSize: 16);
+        await Assert.That(stream.EnsureBuffered()).IsTrue();
+        await Assert.That(stream.BufferedData.Count).IsEqualTo(16);
+        await Assert.That(stream.BufferedData[^1]).IsEqualTo((byte) '\r');
+
+        await Assert.That(await stream.ReadLineAsync(lengthLimit: 100, CancellationToken.None)).IsEqualTo("0123456789abcde");
+        await Assert.That(await stream.ReadLineAsync(lengthLimit: 100, CancellationToken.None)).IsEqualTo("next");
+    }
+
+    // The last line has no CRLF, so it is read the slow way, to the end of the stream.
+    [Test]
+    public async Task ReadLineAsync_ConsecutiveBufferedLines_AreReadInTurn()
+    {
+        var stream = MakeStream("one\r\ntwo\r\n\r\nthree", bufferSize: 4096);
+
+        await Assert.That(await stream.ReadLineAsync(lengthLimit: 100, CancellationToken.None)).IsEqualTo("one");
+        await Assert.That(await stream.ReadLineAsync(lengthLimit: 100, CancellationToken.None)).IsEqualTo("two");
+        await Assert.That(await stream.ReadLineAsync(lengthLimit: 100, CancellationToken.None)).IsEmpty();
+        await Assert.That(await stream.ReadLineAsync(lengthLimit: 100, CancellationToken.None)).IsEqualTo("three");
+    }
+
+    // Only CRLF ends a line. A bare CR or LF is content.
+    [Test]
+    [Arguments(4096)]
+    [Arguments(16)]
+    public async Task ReadLine_BareCrAndLf_AreContent(int bufferSize)
+    {
+        var stream = MakeStream("a\rb\nc\r\r\nd\r\n", bufferSize);
+
+        await Assert.That(stream.ReadLine(lengthLimit: 100)).IsEqualTo("a\rb\nc\r");
+        await Assert.That(stream.ReadLine(lengthLimit: 100)).IsEqualTo("d");
+    }
+
+    // At 16 bytes the multi-byte characters are split across refills.
+    [Test]
+    [Arguments(4096)]
+    [Arguments(16)]
+    public async Task ReadLine_MultiByteCharacters_AreDecoded(int bufferSize)
+    {
+        var stream = MakeStream("héllo wörld ✓ 日本語\r\n", bufferSize);
+
+        await Assert.That(stream.ReadLine(lengthLimit: 100)).IsEqualTo("héllo wörld ✓ 日本語");
+    }
+
+    [Test]
+    public async Task TryTakeBufferedLine_WithoutABufferedCrlf_ConsumesNothing()
+    {
+        var stream = MakeStream("no terminator", bufferSize: 4096);
+        await Assert.That(stream.EnsureBuffered()).IsTrue();
+
+        await Assert.That(stream.TryTakeBufferedLine(lengthLimit: 100, out _)).IsFalse();
+
+        await Assert.That(stream.BufferedData.Count).IsEqualTo(13);
+        await Assert.That(stream.ReadLine(lengthLimit: 100)).IsEqualTo("no terminator");
+    }
+
     static BufferedReadStream MakeStream(string text, int bufferSize) =>
         new(new MemoryStream(Encoding.UTF8.GetBytes(text)), bufferSize);
 

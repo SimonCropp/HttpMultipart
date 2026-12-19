@@ -320,13 +320,67 @@ sealed class BufferedReadStream :
     }
 
     /// <summary>
+    /// Takes the line at the front of the buffered data, without its CRLF, if all of it is already
+    /// buffered. Otherwise returns false and consumes nothing, leaving the line to
+    /// <see cref="ReadLine"/> or <see cref="ReadLineAsync"/>.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// A section's headers and the rest of a boundary line are nearly always buffered whole, so this is
+    /// how they are read: straight from the buffer, where the general path copies every line into a
+    /// <see cref="MemoryStream"/> first. The returned span is valid until the next read.
+    /// </para>
+    /// <para>
+    /// The general path counts the CR against <paramref name="lengthLimit"/> and not the LF, so a line
+    /// it would refuse is left to it here, to be refused with the same message.
+    /// </para>
+    /// </remarks>
+    public bool TryTakeBufferedLine(int lengthLimit, out ReadOnlySpan<byte> line)
+    {
+        CheckDisposed();
+        var buffered = buffer.AsSpan(bufferOffset, bufferCount);
+        var end = buffered.IndexOf("\r\n"u8);
+        if (end < 0 ||
+            end >= lengthLimit)
+        {
+            line = default;
+            return false;
+        }
+
+        line = buffered[..end];
+        bufferOffset += end + 2;
+        bufferCount -= end + 2;
+        return true;
+    }
+
+    /// <summary>
+    /// <see cref="TryTakeBufferedLine"/>, decoded. An async caller uses this one, since it cannot hold
+    /// the span.
+    /// </summary>
+    public bool TryReadBufferedLine(int lengthLimit, out string line)
+    {
+        if (TryTakeBufferedLine(lengthLimit, out var bytes))
+        {
+            line = Encoding.UTF8.GetString(bytes);
+            return true;
+        }
+
+        line = "";
+        return false;
+    }
+
+    /// <summary>
     /// Reads a line. A line is defined as a sequence of characters followed by a carriage return
     /// immediately followed by a line feed. The resulting string does not contain the terminating
     /// carriage return and line feed.
     /// </summary>
     public string ReadLine(int lengthLimit)
     {
-        CheckDisposed();
+        if (TryReadBufferedLine(lengthLimit, out var line))
+        {
+            return line;
+        }
+
         using var builder = new MemoryStream(200);
         bool foundCr = false, foundCrlf = false;
         var lineLength = 0;
@@ -346,7 +400,11 @@ sealed class BufferedReadStream :
     /// </summary>
     public async Task<string> ReadLineAsync(int lengthLimit, CancellationToken cancel)
     {
-        CheckDisposed();
+        if (TryReadBufferedLine(lengthLimit, out var line))
+        {
+            return line;
+        }
+
         using var builder = new MemoryStream(200);
         bool foundCr = false, foundCrlf = false;
         var lineLength = 0;

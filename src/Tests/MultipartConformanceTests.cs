@@ -330,6 +330,84 @@ public class MultipartConformanceTests
         await Assert.That(section.ContentLength).IsNull();
     }
 
+    // A header line the buffer cannot hold whole is read the slow way and parsed as a string, and the
+    // buffered lines after it go back to being parsed from the buffer. The two have to produce the same
+    // headers, so this reads at the default buffer, where the long line is buffered whole but too long
+    // to decode on the stack, and at the smallest buffer the reader accepts, where it is split.
+    [Test]
+    [Arguments(4096)]
+    [Arguments(21)]
+    public async Task AHeaderLongerThanTheBufferReadsTheSame(int bufferSize)
+    {
+        var filename = new string('f', 300);
+        var stream = MakeStream(
+            $"""
+            --test-boundary
+            Content-Type: text/plain
+            Content-Disposition: form-data; name="file"; filename="{filename}"
+            X-Custom:   padded value
+
+            data
+            --test-boundary--
+
+            """.Crlf());
+        var reader = new MultipartReader(boundary, stream, bufferSize);
+
+        var section = await ReadSection(reader);
+        await Assert.That(section.Headers).Count().IsEqualTo(3);
+        await Assert.That(section.ContentType).IsEqualTo("text/plain");
+        await Assert.That(section.ContentDisposition).IsEqualTo($"form-data; name=\"file\"; filename=\"{filename}\"");
+        await Assert.That(section.Headers!["X-Custom"]).IsEqualTo("padded value");
+        await Assert.That(await Body(section)).IsEqualTo("data");
+    }
+
+    // HeadersLengthLimit counts the decoded characters of each line, not the bytes on the wire. These
+    // lines are 85 and 40 bytes but 45 and 40 characters, so they fit a limit of 100 only when counted
+    // in characters, which is how a line parsed from the buffer is counted too.
+    [Test]
+    public async Task HeadersLengthLimitCountsCharactersNotBytes()
+    {
+        var umlauts = new string('ü', 40);
+        var padding = new string('b', 35);
+        var reader = Read(
+            $"""
+            --test-boundary
+            X-A: {umlauts}
+            X-B: {padding}
+
+            data
+            --test-boundary--
+
+            """);
+        reader.HeadersLengthLimit = 100;
+
+        var section = await ReadSection(reader);
+        await Assert.That(section.Headers!["X-A"]).IsEqualTo(umlauts);
+        await Assert.That(section.Headers!["X-B"]).IsEqualTo(padding);
+    }
+
+    // The value is trimmed of any Unicode white space, as string.Trim always did, not only the ASCII a
+    // byte-level trim would see, so a no-break space after the value goes too.
+    [Test]
+    public async Task HeaderValuesAreTrimmedOfUnicodeWhiteSpace()
+    {
+        var reader = Read("--test-boundary\nX-Custom:\t value\u00A0 \n\ndata\n--test-boundary--\n");
+
+        var section = await ReadSection(reader);
+        await Assert.That(section.Headers!["X-Custom"]).IsEqualTo("value");
+    }
+
+    [Test]
+    [Arguments("not a header")]
+    [Arguments(": no name")]
+    public async Task AHeaderLineWithoutANameIsRefused(string line)
+    {
+        var reader = Read($"--test-boundary\n{line}\n\ndata\n--test-boundary--\n");
+
+        var exception = await Assert.ThrowsExactlyAsync<InvalidDataException>(() => reader.ReadNextSectionAsync());
+        await Assert.That(exception!.Message).IsEqualTo($"Invalid header line: {line}");
+    }
+
     // Not covered upstream: the per-section body limit the transport cannot enforce for the caller.
     [Test]
     public async Task BodyLengthLimitIsEnforced()
